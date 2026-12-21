@@ -146,6 +146,40 @@
     return out;
   }
 
+  // Токен времени: сервер выдаёт его при загрузке страницы и проверяет при заявке (защита от ботов).
+  var token = null;
+  function getToken() {
+    if (!C.apiUrl) return Promise.resolve(null);
+    return fetch(C.apiUrl + (C.apiUrl.indexOf("?") < 0 ? "?" : "&") + "action=token")
+      .then(function (r) { return r.json(); })
+      .then(function (t) { if (t && t.ok) token = { t: t.t, s: t.s }; return token; })
+      .catch(function () { return null; });
+  }
+  getToken();
+
+  function postClaim(payload, retried) {
+    return (token ? Promise.resolve(token) : getToken())
+      .then(function (tok) {
+        payload.token = tok;
+        return fetch(C.apiUrl, {
+          method: "POST",
+          // text/plain — без CORS-preflight, так Apps Script принимает запрос
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload)
+        });
+      })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && !res.ok && !retried) {
+          // слишком быстро — ждём и пробуем ещё раз; токен устарел — берём новый
+          if (res.error === "too_fast") return new Promise(function (ok) { setTimeout(ok, ((res.wait || 2) + 0.5) * 1000); })
+            .then(function () { return postClaim(payload, true); });
+          if (res.error === "bad_token") { token = null; return getToken().then(function () { return postClaim(payload, true); }); }
+        }
+        return res;
+      });
+  }
+
   form.addEventListener("submit", function (e) {
     e.preventDefault();
     errEl.hidden = true;
@@ -163,20 +197,14 @@
 
     btn.disabled = true;
     btn.textContent = "Отправляем…";
-    fetch(C.apiUrl, {
-      method: "POST",
-      // text/plain — без CORS-preflight, так Apps Script принимает запрос
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        action: "claim",
-        phone: phone,
-        campaign: C.campaign,
-        page: location.href.split("?")[0],
-        utm: utm(),
-        company: form.company.value
-      })
+    postClaim({
+      action: "claim",
+      phone: phone,
+      campaign: C.campaign,
+      page: location.href.split("?")[0],
+      utm: utm(),
+      company: form.company.value
     })
-      .then(function (r) { return r.json(); })
       .then(function (res) {
         if (!res || !res.ok) throw new Error((res && res.error) || "server");
         try { localStorage.setItem(STORE_KEY, phone); } catch (e) {}
@@ -186,7 +214,9 @@
         var map = {
           invalid_phone: "Проверьте номер: нужен мобильный +7 (7XX) XXX-XX-XX",
           no_codes: "Акция ещё не запущена. Попробуйте чуть позже.",
-          rate_limited: "Слишком много попыток, попробуйте через минуту"
+          rate_limited: "Слишком много попыток, попробуйте через минуту",
+          too_fast: "Подождите пару секунд и нажмите ещё раз",
+          bad_token: "Обновите страницу и попробуйте ещё раз"
         };
         showError(map[err.message] || "Не получилось отправить. Попробуйте ещё раз.");
       })
