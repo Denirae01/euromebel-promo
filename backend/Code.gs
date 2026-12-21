@@ -3,24 +3,19 @@
  * Google Таблица + Apps Script (бесплатно, без своего сервера).
  *
  * Что делает:
- *  - принимает email с лендинга (POST от GitHub Pages);
- *  - выдаёт каждому email один свободный промокод из загруженного пула;
- *  - ставит заявку в очередь отправки;
- *  - отправляет письмо через ваш сервис (WEBHOOK_URL) — сразу или позже, пачкой;
- *  - даёт салонам проверить и погасить код (страница check.html).
+ *  - принимает номер телефона с лендинга (POST от GitHub Pages);
+ *  - отправляет всем один общий промокод (PROMO_CODE в свойствах скрипта);
+ *  - сразу отправляет промокод в WhatsApp шаблоном WABA через Wazzup (API v3);
+ *  - если отправка не удалась — заявка остаётся в очереди, её можно дослать позже;
  *
  * Настройки — в «Настройки проекта → Свойства скрипта» (см. README).
  */
 
 // ---------- названия листов и колонок ----------
-var SH_CODES = 'Промокоды';
 var SH_LEADS = 'Заявки';
-var SH_IMPORT = 'Загрузка';
 
-var CODES_HEAD = ['Код', 'Статус', 'Email', 'Выдан', 'Погашен', 'Салон'];
-var LEADS_HEAD = ['Дата', 'Email', 'Код', 'Кампания', 'Отправка', 'Отправлено', 'Ошибка', 'Страница', 'UTM'];
+var LEADS_HEAD = ['Дата', 'Телефон', 'Код', 'Кампания', 'Отправка', 'Отправлено', 'Ошибка', 'Страница', 'UTM'];
 
-var ST_FREE = 'свободен', ST_ISSUED = 'выдан', ST_REDEEMED = 'погашен';
 var SEND_PENDING = 'ожидает', SEND_OK = 'отправлено', SEND_ERR = 'ошибка';
 
 // ============================================================
@@ -30,13 +25,17 @@ function cfg_() {
   var p = PropertiesService.getScriptProperties().getProperties();
   return {
     spreadsheetId: p.SPREADSHEET_ID || '',
-    webhookUrl: p.WEBHOOK_URL || '',          // URL вашего сервиса рассылки
+    // WhatsApp через Wazzup (основной способ)
+    wazzupKey: p.WAZZUP_API_KEY || '',        // API-ключ Wazzup — ТОЛЬКО здесь, не в config.js
+    wazzupChannel: p.WAZZUP_CHANNEL_ID || '', // id канала WhatsApp (uuid)
+    wazzupTemplate: p.WAZZUP_TEMPLATE_ID || '', // id одобренного WABA-шаблона
+    headerImage: p.WAZZUP_HEADER_IMAGE || '', // картинка в шапке шаблона (если она там есть)
+    templateValues: p.WAZZUP_TEMPLATE_VALUES || '', // свой порядок переменных, JSON, см. README
+    // запасной вариант: свой сервис
+    webhookUrl: p.WEBHOOK_URL || '',
     webhookSecret: p.WEBHOOK_SECRET || '',    // передаётся в заголовке X-Promo-Secret
     sendOnClaim: p.SEND_ON_CLAIM !== 'false', // отправлять сразу при заявке
-    sendViaGmail: p.SEND_VIA_GMAIL === 'true',// запасной вариант: письмо из Gmail владельца
-    fromName: p.FROM_NAME || 'EuroMebel',
-    replyTo: p.REPLY_TO || '',
-    staffPin: p.STAFF_PIN || '',
+    promoCode: String(p.PROMO_CODE || '').trim(), // один промокод для всех
     discount: p.DISCOUNT || '−20%',
     scope: p.SCOPE || 'на всю мягкую мебель',
     validUntil: p.VALID_UNTIL || '',
@@ -57,6 +56,8 @@ function sheet_(name, head) {
     if (head) {
       sh.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold');
       sh.setFrozenRows(1);
+      var tc = head.indexOf('Телефон');
+      if (tc >= 0) sh.getRange(1, tc + 1, sh.getMaxRows(), 1).setNumberFormat('@'); // +7… храним как текст
     }
   }
   return sh;
@@ -68,11 +69,11 @@ function sheet_(name, head) {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Промо')
     .addItem('1. Подготовить таблицу', 'setup')
-    .addItem('2. Загрузить коды из листа «Загрузка»', 'importCodes')
-    .addItem('Сгенерировать коды…', 'generateCodesPrompt')
+    .addItem('2. Задать промокод…', 'setPromoCodePrompt')
     .addSeparator()
     .addItem('Отправить всем, кому ещё не отправлено', 'sendPending')
     .addItem('Включить автоотправку (каждые 10 мин)', 'installAutoSend')
+    .addItem('Тест WhatsApp на мой номер…', 'testWhatsAppPrompt')
     .addItem('Выключить автоотправку', 'removeAutoSend')
     .addSeparator()
     .addItem('Статистика', 'showStats')
@@ -81,72 +82,21 @@ function onOpen() {
 
 function setup() {
   PropertiesService.getScriptProperties().setProperty('SPREADSHEET_ID', SpreadsheetApp.getActiveSpreadsheet().getId());
-  sheet_(SH_CODES, CODES_HEAD);
   sheet_(SH_LEADS, LEADS_HEAD);
-  var imp = sheet_(SH_IMPORT, ['Вставьте промокоды в колонку A (по одному в строке), затем меню Промо → «Загрузить коды»']);
-  imp.setColumnWidth(1, 420);
-  SpreadsheetApp.getUi().alert('Готово. Листы «Промокоды», «Заявки» и «Загрузка» созданы.');
+  SpreadsheetApp.getUi().alert('Готово. Лист «Заявки» создан. Теперь: Промо → 2. Задать промокод…');
 }
 
-// ============================================================
-//  Загрузка промокодов
-// ============================================================
-/** Переносит коды из листа «Загрузка» (колонка A) в пул. Дубликаты пропускаются. */
-function importCodes() {
-  var lock = LockService.getScriptLock(); lock.waitLock(30000);
-  try {
-    var imp = sheet_(SH_IMPORT);
-    var codesSh = sheet_(SH_CODES, CODES_HEAD);
-    var last = imp.getLastRow();
-    if (last < 2) { SpreadsheetApp.getUi().alert('Лист «Загрузка» пуст: вставьте коды в колонку A начиная со 2-й строки.'); return; }
-    var raw = imp.getRange(2, 1, last - 1, 1).getValues();
-    var existing = {};
-    if (codesSh.getLastRow() > 1) {
-      codesSh.getRange(2, 1, codesSh.getLastRow() - 1, 1).getValues().forEach(function (r) { existing[String(r[0]).trim().toUpperCase()] = 1; });
-    }
-    var rows = [], dup = 0, empty = 0;
-    raw.forEach(function (r) {
-      var c = String(r[0]).trim().toUpperCase();
-      if (!c) { empty++; return; }
-      if (existing[c]) { dup++; return; }
-      existing[c] = 1;
-      rows.push([c, ST_FREE, '', '', '', '']);
-    });
-    if (rows.length) codesSh.getRange(codesSh.getLastRow() + 1, 1, rows.length, CODES_HEAD.length).setValues(rows);
-    imp.getRange(2, 1, last - 1, 1).clearContent();
-    SpreadsheetApp.getUi().alert('Загружено: ' + rows.length + '\nДубликаты пропущены: ' + dup);
-  } finally { lock.releaseLock(); }
-}
-
-function generateCodesPrompt() {
+/** Один промокод на всех. Хранится в свойстве PROMO_CODE. */
+function setPromoCodePrompt() {
   var ui = SpreadsheetApp.getUi();
-  var r = ui.prompt('Сколько кодов сгенерировать?', 'Например 1000. Формат: SOFT20-XXXXXX', ui.ButtonSet.OK_CANCEL);
+  var cur = cfg_().promoCode;
+  var r = ui.prompt('Промокод акции', 'Этот код получат все участники. Он должен быть заведён в 1С.' +
+    (cur ? '\nСейчас: ' + cur : ''), ui.ButtonSet.OK_CANCEL);
   if (r.getSelectedButton() !== ui.Button.OK) return;
-  var n = parseInt(r.getResponseText(), 10);
-  if (!(n > 0 && n <= 50000)) { ui.alert('Введите число от 1 до 50000'); return; }
-  var added = generateCodes(n, 'SOFT20');
-  ui.alert('Сгенерировано ' + added + ' кодов. Не забудьте завести их в 1С / на сайте, чтобы касса их принимала.');
-}
-
-/** Генерирует n уникальных кодов вида PREFIX-XXXXXX и добавляет в пул. */
-function generateCodes(n, prefix) {
-  var ALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // без 0/O, 1/I
-  var codesSh = sheet_(SH_CODES, CODES_HEAD);
-  var existing = {};
-  if (codesSh.getLastRow() > 1) {
-    codesSh.getRange(2, 1, codesSh.getLastRow() - 1, 1).getValues().forEach(function (r) { existing[r[0]] = 1; });
-  }
-  var rows = [];
-  while (rows.length < n) {
-    var s = '';
-    for (var i = 0; i < 6; i++) s += ALPH.charAt(Math.floor(Math.random() * ALPH.length));
-    var code = prefix + '-' + s;
-    if (existing[code]) continue;
-    existing[code] = 1;
-    rows.push([code, ST_FREE, '', '', '', '']);
-  }
-  codesSh.getRange(codesSh.getLastRow() + 1, 1, rows.length, CODES_HEAD.length).setValues(rows);
-  return rows.length;
+  var code = r.getResponseText().trim().toUpperCase();
+  if (!/^[A-Z0-9А-ЯЁ_-]{3,30}$/.test(code)) { ui.alert('Код: 3–30 символов, буквы, цифры, «-» или «_».'); return; }
+  PropertiesService.getScriptProperties().setProperty('PROMO_CODE', code);
+  ui.alert('Промокод сохранён: ' + code);
 }
 
 // ============================================================
@@ -157,8 +107,6 @@ function doPost(e) {
   try { body = JSON.parse(e.postData.contents || '{}'); } catch (err) { return json_({ ok: false, error: 'bad_request' }); }
   try {
     if (body.action === 'claim') return json_(claim_(body));
-    if (body.action === 'check') return json_(staff_(body, false));
-    if (body.action === 'redeem') return json_(staff_(body, true));
     return json_({ ok: false, error: 'unknown_action' });
   } catch (err) {
     console.error(err);
@@ -174,15 +122,22 @@ function json_(o) {
   return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
 }
 
-var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+// Казахстанский мобильный в формате +77XXXXXXXXX
+var PHONE_RE = /^\+77\d{9}$/;
+
+function normPhone_(raw) {
+  var d = String(raw || '').replace(/\D/g, '');
+  if (d.length === 11 && (d[0] === '7' || d[0] === '8')) d = d.slice(1);
+  return d.length === 10 ? '+7' + d : '';
+}
 
 function claim_(b) {
-  var email = String(b.email || '').trim().toLowerCase();
+  var phone = normPhone_(b.phone);
   if (b.company) return { ok: true };                       // бот заполнил ловушку
-  if (!EMAIL_RE.test(email) || email.length > 254) return { ok: false, error: 'invalid_email' };
+  if (!PHONE_RE.test(phone)) return { ok: false, error: 'invalid_phone' };
 
   var cache = CacheService.getScriptCache();
-  var rk = 'rl:' + email;
+  var rk = 'rl:' + phone;
   var hits = Number(cache.get(rk) || 0);
   if (hits >= 5) return { ok: false, error: 'rate_limited' };
   cache.put(rk, String(hits + 1), 60);
@@ -192,20 +147,15 @@ function claim_(b) {
   var leadRow;
   try {
     var leads = sheet_(SH_LEADS, LEADS_HEAD);
-    // один email — один код
-    var found = leads.getRange('B:B').createTextFinder(email).matchEntireCell(true).findNext();
+    // один номер — одно сообщение (повторно не шлём)
+    var found = leads.getRange('B:B').createTextFinder(phone).matchEntireCell(true).findNext();
     if (found) return { ok: true, repeat: true };
 
-    var codesSh = sheet_(SH_CODES, CODES_HEAD);
-    var free = codesSh.getRange('B:B').createTextFinder(ST_FREE).matchEntireCell(true).findNext();
-    if (!free) return { ok: false, error: 'no_codes' };
-
-    var r = free.getRow();
-    var code = codesSh.getRange(r, 1).getValue();
+    var code = cfg_().promoCode;
+    if (!code) return { ok: false, error: 'no_codes' };              // промокод не задан
     var now = new Date();
-    codesSh.getRange(r, 2, 1, 3).setValues([[ST_ISSUED, email, now]]);
 
-    leads.appendRow([now, email, code, String(b.campaign || ''), SEND_PENDING, '', '',
+    leads.appendRow([now, "'" + phone, code, String(b.campaign || ''), SEND_PENDING, '', '',
       String(b.page || '').slice(0, 300), JSON.stringify(b.utm || {}).slice(0, 500)]);
     leadRow = leads.getLastRow();
   } finally {
@@ -220,52 +170,22 @@ function claim_(b) {
   return { ok: true };
 }
 
-// ---------- салоны: проверка и погашение ----------
-function staff_(b, redeem) {
-  var c = cfg_();
-  if (!c.staffPin) return { ok: false, error: 'staff_disabled' };
-  var cache = CacheService.getScriptCache();
-  var fails = Number(cache.get('pinfail') || 0);
-  if (fails >= 20) return { ok: false, error: 'rate_limited' };
-  if (String(b.pin || '') !== c.staffPin) { cache.put('pinfail', String(fails + 1), 600); return { ok: false, error: 'bad_pin' }; }
-
-  var code = String(b.code || '').trim().toUpperCase();
-  if (!code) return { ok: false, error: 'not_found' };
-  var sh = sheet_(SH_CODES, CODES_HEAD);
-  var cell = sh.getRange('A:A').createTextFinder(code).matchEntireCell(true).findNext();
-  if (!cell) return { ok: false, error: 'not_found' };
-  var r = cell.getRow();
-  var row = sh.getRange(r, 1, 1, CODES_HEAD.length).getValues()[0];
-  var status = row[1];
-
-  if (redeem) {
-    if (status !== ST_ISSUED) return { ok: false, error: status === ST_REDEEMED ? 'already_redeemed' : 'not_issued', status: status };
-    var lock = LockService.getScriptLock(); lock.waitLock(20000);
-    try {
-      sh.getRange(r, 2).setValue(ST_REDEEMED);
-      sh.getRange(r, 5, 1, 2).setValues([[new Date(), String(b.salon || '').slice(0, 100)]]);
-    } finally { lock.releaseLock(); }
-    return { ok: true, status: ST_REDEEMED, discount: c.discount, scope: c.scope };
-  }
-  return {
-    ok: true, status: status, discount: c.discount, scope: c.scope,
-    redeemedAt: row[4] ? Utilities.formatDate(new Date(row[4]), 'Asia/Almaty', 'dd.MM.yyyy HH:mm') : '',
-    salon: row[5] || ''
-  };
-}
-
 // ============================================================
-//  Отправка писем
+//  Отправка SMS / WhatsApp
 // ============================================================
 function deliveryConfigured_() {
   var c = cfg_();
-  return !!(c.webhookUrl || c.sendViaGmail);
+  return !!(wazzupReady_(c) || c.webhookUrl);
+}
+
+function wazzupReady_(c) {
+  return !!(c.wazzupKey && c.wazzupChannel && c.wazzupTemplate);
 }
 
 /** Отправить всем, у кого «ожидает» или «ошибка». Можно запускать из меню или по таймеру. */
 function sendPending() {
   if (!deliveryConfigured_()) {
-    var msg = 'Отправка не настроена: задайте WEBHOOK_URL (ваш сервис) или SEND_VIA_GMAIL=true в свойствах скрипта.';
+    var msg = 'Отправка не настроена: задайте WAZZUP_API_KEY, WAZZUP_CHANNEL_ID и WAZZUP_TEMPLATE_ID в свойствах скрипта.';
     try { SpreadsheetApp.getUi().alert(msg); } catch (e) { console.warn(msg); }
     return;
   }
@@ -288,36 +208,86 @@ function sendRow_(row) {
   var c = cfg_();
   var sh = sheet_(SH_LEADS, LEADS_HEAD);
   var v = sh.getRange(row, 1, 1, LEADS_HEAD.length).getValues()[0];
-  var email = v[1], code = v[2], campaign = v[3];
-  var payload = {
-    email: email, code: code, campaign: campaign,
-    discount: c.discount, scope: c.scope, validUntil: c.validUntil, catalogUrl: c.catalogUrl,
-    subject: 'Ваш промокод ' + c.discount + ' ' + c.scope,
-    html: emailHtml_(code, c)
-  };
+  var phone = normPhone_(v[1]), code = v[2], campaign = v[3];
   try {
-    if (c.webhookUrl) {
-      var resp = UrlFetchApp.fetch(c.webhookUrl, {
-        method: 'post',
-        contentType: 'application/json',
-        headers: { 'X-Promo-Secret': c.webhookSecret },
-        payload: JSON.stringify(payload),
-        muteHttpExceptions: true
-      });
-      var status = resp.getResponseCode();
-      if (status < 200 || status >= 300) throw new Error('HTTP ' + status + ': ' + resp.getContentText().slice(0, 200));
-    } else if (c.sendViaGmail) {
-      var opts = { htmlBody: payload.html, name: c.fromName };
-      if (c.replyTo) opts.replyTo = c.replyTo;
-      MailApp.sendEmail(email, payload.subject, 'Ваш промокод: ' + code, opts);
-    } else {
-      return false;
-    }
+    deliver_(phone, code, campaign, c, 'promo-' + row + '-' + code);
     sh.getRange(row, 5, 1, 3).setValues([[SEND_OK, new Date(), '']]);
     return true;
   } catch (err) {
     sh.getRange(row, 5, 1, 3).setValues([[SEND_ERR, '', String(err).slice(0, 300)]]);
     return false;
+  }
+}
+
+/** Отправляет промокод. Бросает ошибку, если сервис ответил не 2xx. */
+function deliver_(phone, code, campaign, c, dedupId) {
+  if (wazzupReady_(c)) return sendWazzup_(phone, code, c, dedupId);
+  if (c.webhookUrl) {
+    var payload = {
+      phone: phone, code: code, campaign: campaign,
+      discount: c.discount, scope: c.scope, validUntil: c.validUntil, catalogUrl: c.catalogUrl,
+      text: smsText_(code, c)
+    };
+    var resp = UrlFetchApp.fetch(c.webhookUrl, {
+      method: 'post', contentType: 'application/json',
+      headers: { 'X-Promo-Secret': c.webhookSecret },
+      payload: JSON.stringify(payload), muteHttpExceptions: true
+    });
+    var st = resp.getResponseCode();
+    if (st < 200 || st >= 300) throw new Error('HTTP ' + st + ': ' + resp.getContentText().slice(0, 200));
+    return;
+  }
+  throw new Error('Отправка не настроена');
+}
+
+// ---------- WhatsApp через Wazzup API v3 ----------
+// POST https://api.wazzup24.com/v3/message, Authorization: Bearer <API-ключ>
+// chatId — номер без «+» (77071234567). templateValues — значения переменных шаблона по порядку.
+function templateValues_(code, c) {
+  var map = { code: code, discount: c.discount, scope: c.scope, validUntil: c.validUntil, catalogUrl: c.catalogUrl };
+  var fill = function (s) { return String(s).replace(/\{(\w+)\}/g, function (m, k) { return k in map ? map[k] : m; }); };
+  if (c.templateValues) return JSON.parse(c.templateValues).map(fill);   // свой порядок
+  return (c.headerImage ? [c.headerImage] : []).concat([code]);          // по умолчанию: [картинка], код
+}
+
+function sendWazzup_(phone, code, c, dedupId) {
+  var body = {
+    channelId: c.wazzupChannel,
+    chatType: 'whatsapp',
+    chatId: phone.replace(/\D/g, ''),
+    templateId: c.wazzupTemplate,
+    templateValues: templateValues_(code, c),
+    crmMessageId: String(dedupId || '').slice(0, 100)   // защита от дубля при повторной отправке
+  };
+  var resp = UrlFetchApp.fetch('https://api.wazzup24.com/v3/message', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + c.wazzupKey },
+    payload: JSON.stringify(body),
+    muteHttpExceptions: true
+  });
+  var st = resp.getResponseCode(), txt = resp.getContentText();
+  if (st < 200 || st >= 300) {
+    var why = txt;
+    try { var j = JSON.parse(txt); why = [j.error, j.description, j.data && JSON.stringify(j.data)].filter(String).join(' · '); } catch (e) {}
+    throw new Error('Wazzup ' + st + ': ' + String(why).slice(0, 250));
+  }
+  return txt;
+}
+
+/** Меню → «Тест WhatsApp на мой номер…»: шлёт шаблон с кодом TEST-000000, в таблицу ничего не пишет. */
+function testWhatsAppPrompt() {
+  var ui = SpreadsheetApp.getUi(), c = cfg_();
+  if (!wazzupReady_(c)) { ui.alert('Сначала задайте WAZZUP_API_KEY, WAZZUP_CHANNEL_ID и WAZZUP_TEMPLATE_ID в свойствах скрипта.'); return; }
+  var r = ui.prompt('Тест WhatsApp', 'Номер, куда прислать тест (например +7 701 788 88 99):', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  var phone = normPhone_(r.getResponseText());
+  if (!PHONE_RE.test(phone)) { ui.alert('Нужен мобильный номер Казахстана: +7 7XX XXX XX XX'); return; }
+  try {
+    var res = sendWazzup_(phone, 'TEST-000000', c, 'test-' + Date.now());
+    ui.alert('Wazzup принял сообщение на ' + phone + '.\nОтвет: ' + res.slice(0, 200));
+  } catch (err) {
+    ui.alert('Не отправилось.\n' + err.message);
   }
 }
 
@@ -333,30 +303,21 @@ function removeAutoSend() {
   });
 }
 
-// ---------- шаблон письма (можно не использовать, если сервис шлёт свой) ----------
-function emailHtml_(code, c) {
-  var esc = function (s) { return String(s).replace(/[&<>"]/g, function (ch) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]; }); };
-  var valid = c.validUntil ? '<p style="margin:0 0 16px;color:#3D3D3D">Промокод действует до ' + esc(c.validUntil) + ' на euromebel.kz и в салонах EuroMebel.</p>' : '';
-  return '' +
-    '<div style="background:#F4F7FB;padding:32px 16px;font-family:Arial,sans-serif;color:#111111">' +
-    '<div style="max-width:520px;margin:0 auto;background:#FFFFFF;border-radius:20px;padding:32px">' +
-    '<div style="font-weight:800;font-size:26px;margin-bottom:24px"><span style="color:#E30016">Euro</span><span style="color:#00509E">Mebel</span></div>' +
-    '<h1 style="margin:0 0 12px;font-size:28px">Скидка ' + esc(c.discount) + ' ваша</h1>' +
-    '<p style="margin:0 0 20px;color:#3D3D3D">Ваш промокод ' + esc(c.scope) + ':</p>' +
-    '<div style="font-size:30px;font-weight:800;letter-spacing:3px;color:#E30016;border:2px dashed #E30016;border-radius:14px;padding:18px;text-align:center;margin-bottom:20px">' + esc(code) + '</div>' +
-    valid +
-    '<a href="' + esc(c.catalogUrl) + '" style="display:inline-block;background:#E30016;color:#FFFFFF;text-decoration:none;font-weight:700;padding:16px 28px;border-radius:999px">Перейти в каталог</a>' +
-    '</div></div>';
+// ---------- текст для запасного вебхука (WEBHOOK_URL) ----------
+function smsText_(code, c) {
+  var valid = c.validUntil ? ' до ' + c.validUntil : '';
+  // без срока — 67 знаков, это 1 SMS (лимит кириллицы 70); со сроком — 2 SMS
+  return 'EuroMebel: промокод ' + code + ', скидка ' + c.discount + ' ' + c.scope + valid;
 }
 
 // ---------- статистика ----------
 function showStats() {
-  var codes = sheet_(SH_CODES, CODES_HEAD), leads = sheet_(SH_LEADS, LEADS_HEAD);
+  var leads = sheet_(SH_LEADS, LEADS_HEAD);
   var cnt = function (sh, col, val) {
     return sh.getLastRow() < 2 ? 0 : sh.getRange(2, col, sh.getLastRow() - 1, 1).getValues().filter(function (r) { return r[0] === val; }).length;
   };
   SpreadsheetApp.getUi().alert(
-    'Коды: свободно ' + cnt(codes, 2, ST_FREE) + ', выдано ' + cnt(codes, 2, ST_ISSUED) + ', погашено ' + cnt(codes, 2, ST_REDEEMED) +
+    'Промокод: ' + (cfg_().promoCode || 'не задан') +
     '\nЗаявки: всего ' + Math.max(leads.getLastRow() - 1, 0) + ', ждут отправки ' + cnt(leads, 5, SEND_PENDING) +
     ', отправлено ' + cnt(leads, 5, SEND_OK) + ', ошибок ' + cnt(leads, 5, SEND_ERR));
 }
