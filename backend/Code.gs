@@ -31,6 +31,8 @@ function cfg_() {
     wazzupTemplate: p.WAZZUP_TEMPLATE_ID || '', // id одобренного WABA-шаблона
     headerImage: p.WAZZUP_HEADER_IMAGE || '', // картинка в шапке шаблона (если она там есть)
     templateValues: p.WAZZUP_TEMPLATE_VALUES || '', // свой порядок переменных, JSON, см. README
+    wazzupMode: String(p.WAZZUP_MODE || 'template').trim().toLowerCase(), // 'template' (WABA-шаблон) или 'text' (обычный текст)
+    wazzupText: p.WAZZUP_TEXT || '',          // текст для режима 'text'; подстановки {code}, {discount}, {scope}, {validUntil}, {catalogUrl}
     // запасной вариант: свой сервис
     webhookUrl: p.WEBHOOK_URL || '',
     webhookSecret: p.WEBHOOK_SECRET || '',    // передаётся в заголовке X-Promo-Secret
@@ -179,7 +181,7 @@ function deliveryConfigured_() {
 }
 
 function wazzupReady_(c) {
-  return !!(c.wazzupKey && c.wazzupChannel && c.wazzupTemplate);
+  return !!(c.wazzupKey && c.wazzupChannel && (c.wazzupMode === 'text' || c.wazzupTemplate));
 }
 
 /** Отправить всем, у кого «ожидает» или «ошибка». Можно запускать из меню или по таймеру. */
@@ -250,15 +252,27 @@ function templateValues_(code, c) {
   return (c.headerImage ? [c.headerImage] : []).concat([code]);          // по умолчанию: [картинка], код
 }
 
+/** Текст для режима WAZZUP_MODE=text. */
+function plainText_(code, c) {
+  var map = { code: code, discount: c.discount, scope: c.scope, validUntil: c.validUntil, catalogUrl: c.catalogUrl };
+  var tpl = c.wazzupText ||
+    'EuroMebel: ваш промокод {code}\nСкидка {discount} {scope}.\nНазовите промокод в салоне или менеджеру.\nКаталог: {catalogUrl}';
+  return String(tpl).replace(/\{(\w+)\}/g, function (m, k) { return k in map ? map[k] : m; });
+}
+
 function sendWazzup_(phone, code, c, dedupId) {
   var body = {
     channelId: c.wazzupChannel,
     chatType: 'whatsapp',
     chatId: phone.replace(/\D/g, ''),
-    templateId: c.wazzupTemplate,
-    templateValues: templateValues_(code, c),
     crmMessageId: String(dedupId || '').slice(0, 100)   // защита от дубля при повторной отправке
   };
+  if (c.wazzupMode === 'text') {
+    body.text = plainText_(code, c);                     // обычный текст (WABA: дойдёт только в окне 24 ч после сообщения клиента)
+  } else {
+    body.templateId = c.wazzupTemplate;
+    body.templateValues = templateValues_(code, c);
+  }
   var resp = UrlFetchApp.fetch('https://api.wazzup24.com/v3/message', {
     method: 'post',
     contentType: 'application/json',
@@ -275,16 +289,16 @@ function sendWazzup_(phone, code, c, dedupId) {
   return txt;
 }
 
-/** Меню → «Тест WhatsApp на мой номер…»: шлёт шаблон с кодом TEST-000000, в таблицу ничего не пишет. */
+/** Меню → «Тест WhatsApp на мой номер…»: шлёт сообщение с текущим промокодом (или TEST-000000, если код не задан), в таблицу ничего не пишет. */
 function testWhatsAppPrompt() {
   var ui = SpreadsheetApp.getUi(), c = cfg_();
-  if (!wazzupReady_(c)) { ui.alert('Сначала задайте WAZZUP_API_KEY, WAZZUP_CHANNEL_ID и WAZZUP_TEMPLATE_ID в свойствах скрипта.'); return; }
+  if (!wazzupReady_(c)) { ui.alert('Сначала задайте WAZZUP_API_KEY, WAZZUP_CHANNEL_ID и WAZZUP_TEMPLATE_ID (или WAZZUP_MODE=text) в свойствах скрипта.'); return; }
   var r = ui.prompt('Тест WhatsApp', 'Номер, куда прислать тест (например +7 701 788 88 99):', ui.ButtonSet.OK_CANCEL);
   if (r.getSelectedButton() !== ui.Button.OK) return;
   var phone = normPhone_(r.getResponseText());
   if (!PHONE_RE.test(phone)) { ui.alert('Нужен мобильный номер Казахстана: +7 7XX XXX XX XX'); return; }
   try {
-    var res = sendWazzup_(phone, 'TEST-000000', c, 'test-' + Date.now());
+    var res = sendWazzup_(phone, c.promoCode || 'TEST-000000', c, 'test-' + Date.now());
     ui.alert('Wazzup принял сообщение на ' + phone + '.\nОтвет: ' + res.slice(0, 200));
   } catch (err) {
     ui.alert('Не отправилось.\n' + err.message);
