@@ -1,7 +1,7 @@
 (function () {
   "use strict";
   var C = window.PROMO_CONFIG || {};
-  var STORE_KEY = "em_promo_" + (C.campaign || "default");
+  var STORE_KEY = "em_promo_phone_" + (C.campaign || "default");
 
   // ---------- подставляем настройки из config.js ----------
   function setAll(sel, fn) { document.querySelectorAll(sel).forEach(fn); }
@@ -9,6 +9,8 @@
   if (C.prizeScope) setAll("[data-scope]", function (el) { el.textContent = C.prizeScope; });
   if (C.catalogUrl) setAll("[data-catalog]", function (el) { el.href = C.catalogUrl; });
   if (C.privacyUrl) setAll("[data-privacy]", function (el) { el.href = C.privacyUrl; });
+  if (C.channel) setAll("[data-channel]", function (el) { el.textContent = C.channel; });
+  if (C.channelTo) setAll("[data-channel-to]", function (el) { el.textContent = C.channelTo; });
   if (C.phone) setAll("[data-phone]", function (el) {
     el.textContent = C.phone;
     el.href = "tel:" + C.phone.replace(/[^\d+]/g, "");
@@ -43,7 +45,9 @@
     setTimeout(function () {
       statusEl.hidden = true;
       form.hidden = false;
-      document.getElementById("email").focus({ preventScroll: true });
+      var ph = document.getElementById("phone");
+      ph.focus({ preventScroll: true });
+      ph.setSelectionRange(ph.value.length, ph.value.length);
       form.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }, 900);
   }
@@ -54,16 +58,71 @@
     statusEl.hidden = true;
   }
 
-  function showDone(email) {
+  function showDone(phone) {
     flipAll();
     form.hidden = true;
     done.hidden = false;
-    document.getElementById("doneEmail").textContent = email;
+    document.getElementById("donePhone").textContent = formatPhone(phone.replace(/^\+7/, ""));
     if (C.validUntil) {
       document.getElementById("validLine").textContent =
         " Промокод действует до " + C.validUntil + " на euromebel.kz и в салонах EuroMebel.";
     }
   }
+
+  // ---------- маска телефона +7 (XXX) XXX-XX-XX ----------
+  // Код страны +7 зашит и не стирается; человек вводит только 10 цифр.
+  function phoneDigits(raw) {
+    var d = String(raw).replace(/\D/g, "");
+    // «+7…», «8…» или «7…» с полным номером — отрезаем код страны
+    if (d.length > 10 && (d[0] === "7" || d[0] === "8")) d = d.slice(1);
+    return d.slice(0, 10);
+  }
+  function formatPhone(d) {
+    var out = "+7 ";
+    if (!d.length) return out;
+    out += "(" + d.slice(0, 3);
+    if (d.length >= 3) out += ")";
+    if (d.length > 3) out += " " + d.slice(3, 6);
+    if (d.length > 6) out += "-" + d.slice(6, 8);
+    if (d.length > 8) out += "-" + d.slice(8, 10);
+    return out;
+  }
+  var phoneInput = document.getElementById("phone");
+  // Цифры номера после «+7». typed=true — человек печатает: лишнее просто отрезаем.
+  // typed=false — вставка/автозаполнение: «8 707…», «+7 707…» приводим к 10 цифрам.
+  function localDigits(value, typed) {
+    var v = String(value), rest = /^\s*\+7/.test(v) ? v.replace(/^\s*\+7/, "") : v;
+    var d = rest.replace(/\D/g, "");
+    return typed ? d.slice(0, 10) : phoneDigits(d);
+  }
+  phoneInput.addEventListener("input", function (e) {
+    var el = phoneInput, caret = el.selectionStart || 0;
+    var typed = !e.inputType || e.inputType.indexOf("insertFromPaste") !== 0 && e.inputType !== "insertReplacementText";
+    if (typed && e.inputType === "insertText" && (e.data || "").length > 1) typed = false; // автозаполнение на Android
+    var digits = localDigits(el.value, typed);
+    // сколько цифр номера стоит до курсора
+    var before = Math.min(localDigits(el.value.slice(0, caret), true).length, digits.length);
+    el.value = formatPhone(digits);
+    var pos = el.value.length;
+    if (before < digits.length) {
+      pos = 3;
+      for (var i = 3, seen = 0; i < el.value.length && seen < before; i++) {
+        if (/\d/.test(el.value[i])) { seen++; pos = i + 1; }
+      }
+    }
+    el.setSelectionRange(pos, pos);
+  });
+  phoneInput.addEventListener("keydown", function (e) {
+    // не даём стереть «+7 »
+    var start = phoneInput.selectionStart, end = phoneInput.selectionEnd;
+    if ((e.key === "Backspace" && start <= 3 && end <= 3) || (e.key === "Delete" && start < 3 && end <= 3)) e.preventDefault();
+  });
+  ["focus", "click"].forEach(function (ev) {
+    phoneInput.addEventListener(ev, function () {
+      if (!phoneInput.value || phoneInput.value.indexOf("+7") !== 0) phoneInput.value = "+7 ";
+      if ((phoneInput.selectionStart || 0) < 3) phoneInput.setSelectionRange(phoneInput.value.length, phoneInput.value.length);
+    });
+  });
 
   // Уже участвовал с этого устройства — сразу показываем финал
   try {
@@ -71,10 +130,11 @@
     if (saved) showDone(saved);
   } catch (e) {}
 
-  // ---------- отправка email ----------
+  // ---------- отправка телефона ----------
   var errEl = document.getElementById("error");
   var btn = document.getElementById("submitBtn");
-  var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  // Казахстанский мобильный: +7 7XX XXX XX XX
+  var PHONE_RE = /^\+77\d{9}$/;
 
   function showError(msg) { errEl.textContent = msg; errEl.hidden = false; }
 
@@ -89,13 +149,15 @@
   form.addEventListener("submit", function (e) {
     e.preventDefault();
     errEl.hidden = true;
-    var email = form.email.value.trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) { showError("Проверьте адрес почты"); form.email.focus(); return; }
-    if (form.company.value) { showDone(email); return; } // бот
+    var digits = localDigits(phoneInput.value, true);
+    var phone = "+7" + digits;
+    if (digits.length < 10) { showError("Введите номер полностью: 10 цифр после +7"); phoneInput.focus(); return; }
+    if (!PHONE_RE.test(phone)) { showError("Нужен мобильный номер: после +7 он начинается с 7, например +7 (707) 123-45-67"); phoneInput.focus(); return; }
+    if (form.company.value) { showDone(phone); return; } // бот
 
     if (!C.apiUrl) {
-      console.warn("[promo] apiUrl не задан в config.js — демо-режим, email не сохранён");
-      showDone(email);
+      console.warn("[promo] apiUrl не задан в config.js — демо-режим, телефон не сохранён");
+      showDone(phone);
       return;
     }
 
@@ -107,7 +169,7 @@
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify({
         action: "claim",
-        email: email,
+        phone: phone,
         campaign: C.campaign,
         page: location.href.split("?")[0],
         utm: utm(),
@@ -117,13 +179,13 @@
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (!res || !res.ok) throw new Error((res && res.error) || "server");
-        try { localStorage.setItem(STORE_KEY, email); } catch (e) {}
-        showDone(email);
+        try { localStorage.setItem(STORE_KEY, phone); } catch (e) {}
+        showDone(phone);
       })
       .catch(function (err) {
         var map = {
-          invalid_email: "Проверьте адрес почты",
-          no_codes: "Промокоды закончились — следите за новыми акциями!",
+          invalid_phone: "Проверьте номер: нужен мобильный +7 (7XX) XXX-XX-XX",
+          no_codes: "Акция ещё не запущена. Попробуйте чуть позже.",
           rate_limited: "Слишком много попыток, попробуйте через минуту"
         };
         showError(map[err.message] || "Не получилось отправить. Попробуйте ещё раз.");

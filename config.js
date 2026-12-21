@@ -4,7 +4,7 @@
 window.PROMO_CONFIG = {
   // URL веб-приложения Google Apps Script (см. README → шаг 2).
   // Пока пусто — сайт работает в демо-режиме: игра и форма работают,
-  // но email никуда не сохраняется.
+  // но номер телефона никуда не сохраняется.
   apiUrl: "",
 
   // Размер скидки и на что она действует
@@ -22,6 +22,12 @@ window.PROMO_CONFIG = {
   phone: "+7 705 924 40 44",
   privacyUrl: "https://euromebel.kz/personal-information",
 
-  // Код кампании — пишется в таблицу вместе с email
+  // Каким каналом приходит промокод. Пишется на сайте:
+  // «пришлём в WhatsApp», «Отправили сообщение в WhatsApp на номер…».
+  // Для SMS поставьте channel: "SMS", channelTo: "в SMS".
+  channel: "сообщение в WhatsApp",
+  channelTo: "в WhatsApp",
+
+  // Код кампании — пишется в таблицу вместе с телефоном
   campaign: "SOFT20"
 };

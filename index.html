@@ -28,7 +28,7 @@
   <section class="game" aria-live="polite">
     <span class="eyebrow">Игра от EuroMebel</span>
     <h1>Испытай <span class="blue">удачу</span></h1>
-    <p class="lead">Открой три карты. Совпадут все три — скидка <b class="accent" data-prize>−20%</b> <span data-scope>на всю мягкую мебель</span> ваша. Промокод пришлём на почту.</p>
+    <p class="lead">Открой три карты. Совпадут все три — скидка <b class="accent" data-prize>−20%</b> <span data-scope>на всю мягкую мебель</span> ваша. Промокод пришлём <span data-channel-to>в WhatsApp</span>.</p>
 
     <div class="cards" role="group" aria-label="Карты">
       <button type="button" class="card" data-card="0" aria-label="Открыть карту 1"></button>
@@ -40,15 +40,15 @@
 
     <form class="claim" id="claim" hidden novalidate>
       <h2>Совпадение! Скидка <span class="accent" data-prize>−20%</span> ваша</h2>
-      <label for="email">Куда отправить промокод?</label>
+      <label for="phone">Ваш номер телефона — пришлём промокод <span data-channel-to>в WhatsApp</span></label>
       <div class="row">
-        <input id="email" name="email" type="email" inputmode="email" autocomplete="email" placeholder="name@mail.kz" required>
+        <input id="phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+7 (___) ___-__-__" value="+7 " maxlength="18" required>
         <button type="submit" class="btn" id="submitBtn">Получить промокод</button>
       </div>
       <!-- ловушка для ботов: люди это поле не видят -->
       <input class="hp" type="text" name="company" tabindex="-1" autocomplete="off" aria-hidden="true">
       <p class="error" id="error" role="alert" hidden></p>
-      <p class="consent">Нажимая кнопку, вы соглашаетесь получать письма от EuroMebel и с <a data-privacy href="https://euromebel.kz/personal-information" target="_blank" rel="noopener">политикой конфиденциальности</a>.</p>
+      <p class="consent">Нажимая кнопку, вы соглашаетесь получать сообщения от EuroMebel в WhatsApp и с <a data-privacy href="https://euromebel.kz/personal-information" target="_blank" rel="noopener">политикой конфиденциальности</a>.</p>
     </form>
 
     <div class="done" id="done" hidden>
@@ -56,7 +56,7 @@
         <span class="check" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
         <h2>Промокод уже летит</h2>
       </div>
-      <p>Отправим его на <b id="doneEmail"></b>. Если письма нет — загляните в «Промоакции» или «Спам».<span id="validLine"></span></p>
+      <p>Отправили <span data-channel>сообщение в WhatsApp</span> на номер <b id="donePhone"></b>. Обычно оно приходит в течение минуты.<span id="validLine"></span></p>
       <a class="btn" data-catalog href="https://euromebel.kz/">Перейти в каталог</a>
     </div>
   </section>

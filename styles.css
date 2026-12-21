@@ -153,14 +153,15 @@ h2 {
 .claim { display: flex; flex-direction: column; gap: 14px; max-width: 620px; }
 .claim label { font-size: 17px; font-weight: 500; color: var(--ink-2); }
 .row { display: flex; gap: 12px; }
-input[type=email] {
+input[type=tel] {
   flex: 1; min-width: 0;
   height: 60px; padding: 0 24px;
   border-radius: 999px; border: 1.5px solid var(--line);
   background: #fff;
   font: 500 18px var(--font); color: var(--ink);
+  letter-spacing: .02em; font-variant-numeric: tabular-nums;
 }
-input[type=email]:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(0,80,158,.15); }
+input[type=tel]:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(0,80,158,.15); }
 .hp { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
 .btn {
   display: inline-flex; align-items: center; justify-content: center;
@@ -244,7 +245,8 @@ input[type=email]:focus { outline: none; border-color: var(--blue); box-shadow: 
   .face.front b { font-size: 24px; }
   .status { text-align: center; }
   .row { flex-direction: column; }
-  input[type=email] { flex: none; width: 100%; }
-  input[type=email], .btn { height: 56px; font-size: 17px; }
+  input[type=tel] { flex: none; width: 100%; }
+  input[type=tel], .btn { height: 56px; font-size: 17px; }
   .done .btn { align-self: stretch; }
 }
+#donePhone { white-space: nowrap; }
