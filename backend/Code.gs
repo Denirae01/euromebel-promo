@@ -41,7 +41,12 @@ function cfg_() {
     discount: p.DISCOUNT || '−20%',
     scope: p.SCOPE || 'на всю мягкую мебель',
     validUntil: p.VALID_UNTIL || '',
-    catalogUrl: p.CATALOG_URL || 'https://euromebel.kz/'
+    catalogUrl: p.CATALOG_URL || 'https://euromebel.kz/',
+    // защита от накрутки
+    maxPerHour: Number(p.MAX_PER_HOUR || 60),   // не больше N отправок в WhatsApp за час
+    maxPerDay: Number(p.MAX_PER_DAY || 300),    // и не больше N за сутки; сверх лимита заявки ждут в очереди
+    minFillSec: Number(p.MIN_FILL_SEC || 4),    // минимум секунд от открытия страницы до заявки
+    alertEmail: p.ALERT_EMAIL || ''             // куда писать о всплеске заявок
   };
 }
 
@@ -116,8 +121,88 @@ function doPost(e) {
   }
 }
 
-function doGet() {
+function doGet(e) {
+  if (e && e.parameter && e.parameter.action === 'token') return json_(issueToken_());
   return json_({ ok: true, service: 'euromebel-promo' });
+}
+
+// ---------- защита: токен времени ----------
+// Страница при загрузке берёт токен {t, s}: серверное время + подпись.
+// Заявка принимается, только если с момента выдачи прошло >= MIN_FILL_SEC и < 2 ч.
+function tokenSecret_() {
+  var props = PropertiesService.getScriptProperties();
+  var s = props.getProperty('TOKEN_SECRET');
+  if (!s) { s = Utilities.getUuid() + Utilities.getUuid(); props.setProperty('TOKEN_SECRET', s); }
+  return s;
+}
+function sign_(t) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(String(t), tokenSecret_()));
+}
+function issueToken_() {
+  var t = Date.now();
+  return { ok: true, t: t, s: sign_(t) };
+}
+/** null — всё хорошо, иначе объект ошибки для ответа. */
+function checkToken_(tok, c) {
+  if (!tok || !tok.t || !tok.s || sign_(tok.t) !== String(tok.s)) return { ok: false, error: 'bad_token' };
+  var age = (Date.now() - Number(tok.t)) / 1000;
+  if (age < c.minFillSec) return { ok: false, error: 'too_fast', wait: Math.ceil(c.minFillSec - age) };
+  if (age > 2 * 3600) return { ok: false, error: 'bad_token' };
+  return null;
+}
+
+// ---------- защита: формулы в таблице ----------
+// Всё, что пришло с сайта, пишем как текст: строка, начинающаяся с = + - @, иначе стала бы формулой.
+function safeCell_(v) {
+  var s = String(v == null ? '' : v);
+  return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+}
+
+// ---------- защита: лимит отправок ----------
+// Счётчики за текущий час и сутки (по времени скрипта). Сверх лимита — не шлём, заявка ждёт в очереди.
+function quotaKeys_() {
+  var tz = Session.getScriptTimeZone();
+  var now = new Date();
+  return { h: 'Q_H_' + Utilities.formatDate(now, tz, 'yyyyMMddHH'), d: 'Q_D_' + Utilities.formatDate(now, tz, 'yyyyMMdd') };
+}
+/** Занимает одну отправку из лимита. false — лимит исчерпан. */
+function takeQuota_(c) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var props = PropertiesService.getScriptProperties(), k = quotaKeys_();
+    var h = Number(props.getProperty(k.h) || 0), d = Number(props.getProperty(k.d) || 0);
+    if (h >= c.maxPerHour || d >= c.maxPerDay) {
+      alertOnce_(c, h >= c.maxPerHour ? k.h : k.d, h, d);
+      return false;
+    }
+    props.setProperty(k.h, String(h + 1));
+    props.setProperty(k.d, String(d + 1));
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+/** Одно письмо на каждый исчерпанный лимит (час или сутки). */
+function alertOnce_(c, key, h, d) {
+  var props = PropertiesService.getScriptProperties();
+  if (!c.alertEmail || props.getProperty('ALERTED_' + key)) return;
+  props.setProperty('ALERTED_' + key, '1');
+  try {
+    MailApp.sendEmail(c.alertEmail, 'EuroMebel промо: достигнут лимит отправок',
+      'Отправки в WhatsApp приостановлены до следующего ' + (key.indexOf('Q_H_') === 0 ? 'часа' : 'дня') + '.\n' +
+      'За час: ' + h + ' из ' + c.maxPerHour + ', за сутки: ' + d + ' из ' + c.maxPerDay + '.\n' +
+      'Новые заявки сохраняются со статусом «ожидает» и уйдут автоматически, когда лимит освободится.\n' +
+      'Если это не реклама, а накрутка — проверьте лист «Заявки». Лимиты: свойства MAX_PER_HOUR и MAX_PER_DAY.');
+  } catch (err) { console.error(err); }
+}
+/** Удаляет счётчики прошлых часов и дней, чтобы не копить свойства. */
+function cleanupQuota_() {
+  var props = PropertiesService.getScriptProperties(), all = props.getKeys(), k = quotaKeys_();
+  all.forEach(function (key) {
+    var base = key.replace(/^ALERTED_/, '');
+    if (/^Q_[HD]_/.test(base) && base !== k.h && base !== k.d) props.deleteProperty(key);
+  });
 }
 
 function json_(o) {
@@ -137,6 +222,8 @@ function claim_(b) {
   var phone = normPhone_(b.phone);
   if (b.company) return { ok: true };                       // бот заполнил ловушку
   if (!PHONE_RE.test(phone)) return { ok: false, error: 'invalid_phone' };
+  var tokErr = checkToken_(b.token, cfg_());
+  if (tokErr) return tokErr;
 
   var cache = CacheService.getScriptCache();
   var rk = 'rl:' + phone;
@@ -157,8 +244,8 @@ function claim_(b) {
     if (!code) return { ok: false, error: 'no_codes' };              // промокод не задан
     var now = new Date();
 
-    leads.appendRow([now, "'" + phone, code, String(b.campaign || ''), SEND_PENDING, '', '',
-      String(b.page || '').slice(0, 300), JSON.stringify(b.utm || {}).slice(0, 500)]);
+    leads.appendRow([now, "'" + phone, safeCell_(code), safeCell_(String(b.campaign || '').slice(0, 50)), SEND_PENDING, '', '',
+      safeCell_(String(b.page || '').slice(0, 300)), safeCell_(JSON.stringify(b.utm || {}).slice(0, 500))]);
     leadRow = leads.getLastRow();
   } finally {
     lock.releaseLock();
@@ -195,19 +282,24 @@ function sendPending() {
   var last = sh.getLastRow();
   if (last < 2) return;
   var statuses = sh.getRange(2, 5, last - 1, 1).getValues();
-  var started = Date.now(), sent = 0, failed = 0;
+  cleanupQuota_();
+  var started = Date.now(), sent = 0, failed = 0, capped = false;
   for (var i = 0; i < statuses.length; i++) {
     if (Date.now() - started > 5 * 60 * 1000) break;        // лимит Apps Script — 6 мин на запуск
     var s = statuses[i][0];
     if (s !== SEND_PENDING && s !== SEND_ERR) continue;
-    if (sendRow_(i + 2)) sent++; else failed++;
+    var r = sendRow_(i + 2);
+    if (r === null) { capped = true; break; }               // лимит отправок исчерпан — остальное позже
+    if (r) sent++; else failed++;
   }
-  var res = 'Отправлено: ' + sent + ', ошибок: ' + failed;
+  var res = 'Отправлено: ' + sent + ', ошибок: ' + failed + (capped ? '. Достигнут лимит отправок — остальные уйдут позже.' : '');
   try { SpreadsheetApp.getUi().alert(res); } catch (e) { console.log(res); }
 }
 
+/** true — отправлено, false — ошибка, null — лимит исчерпан (заявка осталась в очереди). */
 function sendRow_(row) {
   var c = cfg_();
+  if (!takeQuota_(c)) return null;
   var sh = sheet_(SH_LEADS, LEADS_HEAD);
   var v = sh.getRange(row, 1, 1, LEADS_HEAD.length).getValues()[0];
   var phone = normPhone_(v[1]), code = v[2], campaign = v[3];
@@ -216,7 +308,7 @@ function sendRow_(row) {
     sh.getRange(row, 5, 1, 3).setValues([[SEND_OK, new Date(), '']]);
     return true;
   } catch (err) {
-    sh.getRange(row, 5, 1, 3).setValues([[SEND_ERR, '', String(err).slice(0, 300)]]);
+    sh.getRange(row, 5, 1, 3).setValues([[SEND_ERR, '', safeCell_(String(err).slice(0, 300))]]);
     return false;
   }
 }
