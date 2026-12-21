@@ -5,7 +5,7 @@ window.PROMO_CONFIG = {
   // URL веб-приложения Google Apps Script (см. README → шаг 2).
   // Пока пусто — сайт работает в демо-режиме: игра и форма работают,
   // но номер телефона никуда не сохраняется.
-  apiUrl: "",
+  apiUrl: "https://script.google.com/macros/s/AKfycbzNo_SMenO3S1vmbGWEntRD7n6uqvWhLuIR5Higdi3uzVptnBVr0opq3A_DtjneVQ4X/exec",
 
   // Размер скидки и на что она действует
   prize: "−20%",

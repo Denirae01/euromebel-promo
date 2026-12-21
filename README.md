@@ -65,6 +65,8 @@ GitHub Pages (index.html)  ──POST phone──►  Google Apps Script  ──
 | `WAZZUP_TEMPLATE_ID` | id одобренного WABA-шаблона с промокодом |
 | `WAZZUP_HEADER_IMAGE` | ссылка на картинку, если в шапке шаблона есть изображение. Тогда переменные уходят как `[картинка, код]`, иначе `[код]` |
 | `WAZZUP_TEMPLATE_VALUES` | необязательно: свой порядок переменных, JSON. Пример: `["https://…/banner.png","{code}","{validUntil}"]`. Подстановки: `{code}`, `{discount}`, `{scope}`, `{validUntil}`, `{catalogUrl}` |
+| `WAZZUP_MODE` | `template` (по умолчанию): WABA-шаблон; `text`: обычный текст с промокодом без шаблона. В WABA обычный текст доходит, только если клиент сам написал вам за последние 24 часа |
+| `WAZZUP_TEXT` | необязательно: свой текст для режима `text`. Подстановки: `{code}`, `{discount}`, `{scope}`, `{validUntil}`, `{catalogUrl}` |
 | `SEND_ON_CLAIM` | `true` (по умолчанию): отправлять сразу при заявке; `false`: только вручную или по таймеру |
 | `PROMO_CODE` | общий промокод (удобнее задавать через меню **Промо → 2. Задать промокод…**) |
 | `DISCOUNT` / `SCOPE` / `VALID_UNTIL` / `CATALOG_URL` | значения для подстановок |
